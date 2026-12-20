@@ -16,6 +16,7 @@ converter registry. Supported out of the box:
                 txt  -> pdf, docx          md  -> html, pdf
     Data      : csv  <-> xlsx, csv <-> json, xlsx -> json
     Images    : png / jpg / webp / bmp / gif -> each other, and -> pdf
+    Handwriting: photo or scan -> docx (reads the text with Claude; needs API access)
 
 Add a new conversion by writing one decorated function in converters/.
 """
@@ -41,6 +42,7 @@ reportlab>=4.0,<4.5; python_version < "3.10"
 openpyxl>=3.1
 Pillow>=10.0
 markdown>=3.5
+anthropic>=0.125
 """
 
 FILES[".gitignore"] = r"""__pycache__/
@@ -260,7 +262,7 @@ def convert(src: Path, dst: Path, source: str, target: str) -> None:
 
 
 # Register built-in converters (import for side effects).
-from . import documents, data, images  # noqa: E402,F401
+from . import documents, data, images, handwriting  # noqa: E402,F401
 '''
 
 FILES["converters/documents.py"] = r'''"""Document conversions: docx, pdf, txt, md, html."""
@@ -618,6 +620,128 @@ def convert_image(src: Path, dst: Path):
         img.save(dst, PIL_NAMES.get(target, target.upper()))
 '''
 
+FILES["converters/handwriting.py"] = r'''"""Photo of handwriting (or printed text) -> editable Word document, using Claude's vision.
+
+Needs Claude API access: run `ant auth login`, or set ANTHROPIC_API_KEY. Each image is
+one API request (billed to that account). The image is sent to Anthropic's API to be read.
+"""
+
+import base64
+import io
+import os
+from pathlib import Path
+
+from . import ConversionError, converter
+from .images import IMAGE_FORMATS
+
+MODEL = os.environ.get("HANDWRITING_MODEL", "claude-opus-5-5")
+MAX_EDGE = 2000  # px; larger photos are scaled down (enough to read handwriting, keeps uploads small)
+NO_TEXT = "[no text found]"
+
+PROMPT = f"""Transcribe all the handwritten and printed text in this image, exactly as written.
+
+- Keep the original wording, spelling, punctuation and line breaks. Put a blank line between paragraphs.
+- Write lists as lists, one item per line, keeping any numbers or bullets.
+- Don't correct, summarise, translate or add anything, and don't describe the image.
+- Write [illegible] in place of any word you can't make out.
+- Reply with the transcription only. If the image has no text, reply with exactly: {NO_TEXT}"""
+
+SETUP_HELP = ("Reading handwriting needs Claude API access. On the computer running this app, "
+              "run `ant auth login` (or set the ANTHROPIC_API_KEY environment variable), then restart the app.")
+
+# Word documents are XML, which can't hold NUL or most other control characters.
+_XML_BAD = dict.fromkeys(c for c in range(32) if c not in (9, 10, 13))
+
+
+def _prepare_image(src: Path) -> str:
+    """Upright, RGB, at most MAX_EDGE px, JPEG, base64."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        with Image.open(src) as img:
+            img = ImageOps.exif_transpose(img)  # phone photos are often stored sideways
+            if img.mode != "RGB":
+                rgba = img.convert("RGBA")
+                img = Image.new("RGB", rgba.size, "white")
+                img.paste(rgba, mask=rgba.split()[-1])
+            img.thumbnail((MAX_EDGE, MAX_EDGE))
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=90)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ConversionError("Couldn't open that image. It may be damaged or not really an image.") from exc
+    return base64.standard_b64encode(buf.getvalue()).decode("ascii")
+
+
+def transcribe(src: Path, client=None) -> str:
+    """Return the text Claude reads from the image at src."""
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise ConversionError("Reading handwriting needs the anthropic package: pip install anthropic") from exc
+
+    image = _prepare_image(src)
+    try:
+        client = client or anthropic.Anthropic()
+        response = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            output_config={"effort": "medium"},
+            # If the model declines, the API retries the request on a fallback model.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image}},
+                    {"type": "text", "text": PROMPT},
+                ],
+            }],
+        )
+    except anthropic.AuthenticationError as exc:
+        raise ConversionError("The Claude API key or sign-in was rejected. " + SETUP_HELP) from exc
+    except anthropic.PermissionDeniedError as exc:
+        raise ConversionError("This Claude API account isn't allowed to use that model.") from exc
+    except anthropic.RateLimitError as exc:
+        raise ConversionError("The Claude API is busy or this account hit its limit. Try again in a minute.") from exc
+    except anthropic.BadRequestError as exc:
+        raise ConversionError(f"The Claude API couldn't process that image: {exc.message}") from exc
+    except anthropic.APIStatusError as exc:
+        raise ConversionError(f"The Claude API returned an error ({exc.status_code}). Try again shortly.") from exc
+    except anthropic.APIConnectionError as exc:
+        raise ConversionError("Couldn't reach the Claude API. Check this computer's internet connection.") from exc
+    except TypeError as exc:  # raised by the SDK when no API key or sign-in is configured
+        if "authentication" in str(exc).lower():
+            raise ConversionError(SETUP_HELP) from exc
+        raise
+
+    if response.stop_reason == "refusal":
+        raise ConversionError("Claude declined to read this image.")
+    text = "".join(block.text for block in response.content if block.type == "text").strip()
+    if not text or text == NO_TEXT:
+        raise ConversionError("No text was found in this image.")
+    return text
+
+
+def write_docx(text: str, dst: Path) -> None:
+    """One Word paragraph per blank-line-separated block; single line breaks are kept inside it."""
+    from docx import Document
+
+    doc = Document()
+    for block in text.translate(_XML_BAD).replace("\r\n", "\n").split("\n\n"):
+        lines = block.strip("\n").split("\n")
+        para = doc.add_paragraph()
+        for i, line in enumerate(lines):
+            run = para.add_run(line)
+            if i < len(lines) - 1:
+                run.add_break()
+    doc.save(str(dst))
+
+
+@converter(IMAGE_FORMATS, "docx")
+def image_to_docx(src: Path, dst: Path):
+    write_docx(transcribe(src), dst)
+'''
+
 FILES["templates/index.html"] = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -869,7 +993,9 @@ function pick(f) {
     setStatus(`Sorry, .${src || "unknown"} files aren't supported yet.`, "error");
     return;
   }
-  target.innerHTML = targets.map((t) => `<option value="${t}">${t.toUpperCase()}</option>`).join("");
+  const IMAGES = ["png", "jpg", "webp", "bmp", "gif", "tiff"];
+  const label = (t) => (t === "docx" && IMAGES.includes(src) ? "DOCX (read handwriting / text)" : t.toUpperCase());
+  target.innerHTML = targets.map((t) => `<option value="${t}">${label(t)}</option>`).join("");
   target.disabled = go.disabled = false;
 }
 
@@ -1227,9 +1353,52 @@ def test_table_editor_helpers():
         assert read_table(tmp / f"out.{fmt}") == rows
 
 
+def test_handwriting_to_docx():
+    """Image -> Word via a stand-in for the Claude API client (no network, no key needed)."""
+    from types import SimpleNamespace
+
+    from docx import Document
+    from PIL import Image
+
+    import converters.handwriting as hw
+    from converters import ConversionError
+
+    def fake_client(reply=None, stop="end_turn", error=None):
+        def create(**kwargs):
+            if error:
+                raise error
+            assert kwargs["messages"][0]["content"][0]["source"]["media_type"] == "image/jpeg"
+            return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=reply)])
+        return SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
+
+    tmp = Path(tempfile.mkdtemp())
+    Image.new("RGBA", (3000, 1200), (255, 255, 255, 0)).save(tmp / "note.png")
+
+    real = hw.transcribe
+    try:
+        hw.transcribe = lambda src: real(src, client=fake_client("Dear Ada,\nSee you at 3.\n\nThanks\x07"))
+        convert(tmp / "note.png", tmp / "note.docx", "png", "docx")
+    finally:
+        hw.transcribe = real
+    paras = [p.text for p in Document(str(tmp / "note.docx")).paragraphs]
+    assert paras == ["Dear Ada,\nSee you at 3.", "Thanks"], paras
+
+    for client, message in [
+        (fake_client(hw.NO_TEXT), "No text"),
+        (fake_client("x", stop="refusal"), "declined"),
+        (fake_client(error=TypeError("Could not resolve authentication method.")), "ant auth login"),
+    ]:
+        try:
+            real(tmp / "note.png", client=client)
+            raise AssertionError("expected ConversionError")
+        except ConversionError as exc:
+            assert message in str(exc), exc
+
+
 if __name__ == "__main__":
     test_round_trips()
     test_table_editor_helpers()
+    test_handwriting_to_docx()
     print("All conversions OK")
 '''
 
@@ -1260,13 +1429,20 @@ Open http://127.0.0.1:5000, drop a file in, pick the output format, and click **
 | csv  | xlsx, json |
 | xlsx | csv, json |
 | json | csv, xlsx |
-| png / jpg / webp / bmp / gif / tiff | each other, pdf |
+| png / jpg / webp / bmp / gif / tiff | each other, pdf, docx (reads handwriting) |
 
 **Better DOCX → PDF:** if [LibreOffice](https://www.libreoffice.org/) is installed, it is used
 automatically and keeps layout, images and styling. Without it, the app renders the text and headings.
 
 **PDF → CSV** extracts tables it detects; if there are none, it writes one text line per row.
 Scanned PDFs (images with no text layer) need OCR, which isn't included.
+
+**Handwriting → Word:** convert a photo or scan (png, jpg, webp, bmp, gif, tiff) to **docx** and
+the app reads the handwritten or printed text with Claude's vision and puts it in an editable
+Word document. This needs Claude API access: on the computer running the app, run
+`ant auth login` (or set `ANTHROPIC_API_KEY`) and restart the app. Each image is one API request,
+billed to that account, and the image is sent to Anthropic's API to be read. Set
+`HANDWRITING_MODEL` to use a different Claude model (default `claude-opus-5-5`).
 
 ## Table editor
 

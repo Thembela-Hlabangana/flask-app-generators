@@ -39,7 +39,9 @@ This creates a drag-and-drop file conversion app with a converter registry you c
 | txt | pdf, docx |
 | md | html, pdf |
 | csv / xlsx / json | csv, xlsx, json |
-| png / jpg / webp / bmp / gif / tiff | any of these, or pdf |
+| png / jpg / webp / bmp / gif / tiff | any of these, pdf, or docx (reads handwriting) |
+
+Converting a photo or scan to docx reads the handwritten or printed text with Claude's vision and puts it in an editable Word document. This needs Claude API access: run `ant auth login` or set `ANTHROPIC_API_KEY`. The business app's Tools page has the same converter.
 
 It also has a table editor that opens CSV, Excel or JSON files for editing and exports them again. To add a conversion, write one function with the `@converter("src", "dst")` decorator.
 
